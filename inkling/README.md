@@ -1,104 +1,116 @@
-# Inkling local router (optional add-on)
+# Routeur local Qwen (add-on optionnel)
 
-Routes short, tool-free prompts to a [llama.cpp](https://github.com/ggml-org/llama.cpp)
-server running on your own machine, so the trivial turns cost nothing and never
-leave the computer. It is the cheap floor under `auto`: a 26B model that answers
-"bonjour" or "c'est quoi un mutex" locally, at zero token cost.
+Ce répertoire conserve ses noms historiques `inkling-*` et `INKLING_*`, mais le
+modèle livré par défaut est maintenant **Qwen3.5-4B Q4_K_M**, servi par
+llama.cpp/Vulkan avec **32 768 tokens de contexte**. L'extension route les
+petites questions et les lectures simples vers ce serveur local, puis rend la
+session au modèle précédent. Elle reste volontairement hors de `pi.extensions`
+pour ne rien faire sur une machine sans serveur local.
 
-This is **opt-in and not part of `pi.extensions`**. Without a local server there
-is nothing to route to, so shipping it enabled would only produce warnings. Copy
-the files if you have the hardware.
+## Configuration mesurée
 
-## Two hard constraints, measured on a GTX 1050 Ti / 15 GB
+Machine de référence : GTX 1050 Ti 4 Go, i5-8300H, 15 Go de RAM, llama.cpp
+b12674/Vulkan.
 
-They explain every number in the setup, so read them before tuning anything.
+- GGUF : [`Qwen3.5-4B-Q4_K_M.gguf`](https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF),
+  3,03 Go ;
+- contexte réellement servi : **32 768 tokens** ;
+- VRAM à 32k : environ **3 552 MiB** ;
+- génération : environ **20 tokens/s** ;
+- cache KV : `q8_0` ;
+- thinking désactivé : il se prolongeait excessivement dans les tests ;
+- une requête de 27 574 tokens a réussi, mais son préremplissage a pris 319 s.
 
-1. **A request bigger than the server's `-c` is refused before the model sees it**
-   (`request (8584 tokens) exceeds the available context size (4096 tokens)`).
-   Pi's system prompt *with tool declarations* is ~8.5k tokens; without tools it
-   is ~730. So the tools must be off, and this extension turns them off for the
-   whole time Inkling is selected — it is a chat model here, not an agent.
-2. **Pi reserves `max(4096, 15 % of the input)` tokens of output headroom**
-   (`CONTEXT_SAFETY_TOKENS` in `clampMaxTokensToContext`). A model declared with
-   `contextWindow: 4096` therefore gets `max_completion_tokens: 1`: the answer
-   comes back **silently empty**. The window must be at least
-   `prompt + 4096 + desired output`.
+Les résultats détaillés et les limites de qualité sont dans
+[`qwen3.5-benchmark.md`](qwen3.5-benchmark.md). Qwen n'est pas meilleur sur
+chaque tâche : Inkling a mieux réussi le petit test Python comparatif. Le choix
+retenu privilégie le contexte, la vitesse et les appels d'outils.
 
-With `-c 4096` the model loads but cannot answer. `-c 8192` needs a 4.5 GB Vulkan
-compute buffer and dies with `ErrorOutOfDeviceMemory` on 4 GB. **`-c 6144` fits**
-(3992 MiB used), which leaves a real answer budget of ~1300 tokens.
+## Installation
 
-## Requirements
-
-- ~7 GB free RAM/swap for the smallest usable quant, plus a Vulkan GPU.
-- llama.cpp built with `inkling2_loop` support (b12674 or newer), Vulkan backend.
-- Realistic expectation: **4–5 tokens/s generation, ~13 tokens/s prompt**, so a
-  80-token answer costs ~20 s. This is a chat pet, not a coding agent.
-
-## Setup
-
-1. Binary and model (any paths, exported below or edited into the scripts):
+1. Télécharger le modèle :
 
    ```bash
-   export INKLING_LLAMA_DIR=/data/llm/llama.cpp/llama-b12674
-   export INKLING_MODEL=/data/llm/inkling/Inkling-2-Mini-AD-IQ1_M.gguf   # AD-IQ1_M, ~6.8 GiB
+   mkdir -p /data/llm/qwen
+   curl -L --continue-at - \
+     -o /data/llm/qwen/Qwen3.5-4B-Q4_K_M.gguf \
+     https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf
    ```
 
-2. Copy `inkling/scripts/*.sh` somewhere and adjust the defaults at the top (or
-   export the variables). `start-inkling-server.sh` launches llama-server
-   detached and prints one status line (`launched pid=N` / `already-running` /
-   `starting pid=N`); a server it did not start is never killed.
-
-3. Declare the endpoint: merge `models.json.example` into `~/.pi/agent/models.json`
-   (`contextWindow: 6144`, `maxTokens: 1300` — see constraint 2 above). `cost: 0`
-   keeps it out of `auto`'s candidate pool: this router owns the model, not the
-   tier logic.
-
-4. Cap the compaction settings for this model, in `~/.pi/agent/settings.json`
-   (the defaults, `reserveTokens: 16384` / `keepRecentTokens: 20000`, are larger
-   than the whole window):
+2. Copier `scripts/start-inkling-server.sh` et
+   `scripts/stop-inkling-server.sh` dans `/data/llm/scripts/`, ou définir
+   `INKLING_START_SCRIPT` et `INKLING_STOP_SCRIPT`.
+3. Ajouter le provider de [`models.json.example`](models.json.example) à
+   `~/.pi/agent/models.json` : `qwen-local/qwen3.5-4b-q4_k_m`, avec
+   `contextWindow: 32768` et `maxTokens: 4096`.
+4. Copier `inkling-auto-router.ts` dans `~/.pi/agent/extensions/`, puis `/reload`.
+5. Option recommandée dans `settings.json` :
 
    ```json
    {
      "compaction": {
        "modelOverrides": {
-         "inkling-local/inkling-2-mini-iq1m": { "reserveTokens": 1600, "keepRecentTokens": 1500 }
+         "qwen-local/qwen3.5-4b-q4_k_m": {
+           "reserveTokens": 6000,
+           "keepRecentTokens": 12000
+         }
        }
      }
    }
    ```
 
-5. Install the extension and reload pi:
+`/local:start` démarre le serveur, `/local:stop` l'arrête et `/local:status`
+affiche son état. Ce sont trois commandes pi distinctes, sans argument. Les chemins, le port et le contexte restent configurables
+avec les variables `INKLING_*` documentées dans les scripts.
 
-   ```bash
-   cp inkling/inkling-auto-router.ts ~/.pi/agent/extensions/
-   ```
+Le démarrage est **explicitement manuel** (`AUTO_START = false` dans
+l'extension) : une requête simple ne lance jamais le serveur en arrière-plan,
+et une session restaurée sur le modèle local ne le relance pas non plus. Une
+sélection manuelle du modèle dans `/model` attend le serveur, elle, par dessin.
+Repasser `AUTO_START` à `true` rétablit le préchauffage automatique.
 
-   Configure paths with `INKLING_START_SCRIPT`, `INKLING_STOP_SCRIPT`,
-   `INKLING_PORT`, `INKLING_PROVIDER`, `INKLING_MODEL_ID` (defaults at the top of
-   the file).
+Attention : le `reasoning` doit rester désactivé des **deux** côtés —
+`--reasoning off` dans le script *et* `reasoning: false` /
+`enable_thinking: false` dans `models.json`. Un `models.json` qui réactive
+`enable_thinking` alors que le serveur est en non-thinking reproduit exactement
+la boucle de raisonnement et les réponses tronquées mesurées dans le benchmark.
 
-## What it does
+## Routage et outils
 
-`before_agent_start` classifies the prompt, and a turn goes local only when it is
-short, free of code, free of paths, and free of tooling verbs — the gate is "does
-this fit without tools", not "is this task easy" (that is `auto`'s question).
-Then:
+Pendant un tour local, le loadout est réduit aux quatre outils intégrés `read`,
+`bash`, `edit`, `write`, et le bloc `<available_skills>` est vidé. Le modèle et
+les outils précédents sont restaurés à la fin du tour, y compris après un
+changement manuel de modèle.
 
-- the tools are stripped for the local answer and restored right after it, in
-  `agent_settled`, together with the model you were on (recorded at entry, with
-  `defaultModel` from the settings as fallback);
-- a **manual** selection of Inkling is respected: the router starts the server and
-  strips the tools, but never routes away from your choice;
-- a cold server is **not** waited on: the current turn goes to your normal model
-  while llama.cpp loads in the background, and the next simple prompt is local;
-- `/inkling stop` shuts the server down, `/inkling status` reports
-  `prêt | chargement en cours | arrêté`, `/inkling` starts and waits. On `/quit`
-  the server is stopped only if this extension started it.
+`isSimplePrompt()` accepte les petites questions et les lectures courtes comme
+« lis le fichier README.md ». Les demandes d'écriture, d'édition, de build et
+les tâches de code restent sur le modèle cloud : le routage automatique ne fait
+pas de ce petit modèle un agent de développement complet.
 
-## Tuning the gate
+Avant le routage, `contextFitsInkling()` estime le prompt local, l'historique et
+la nouvelle demande. Le plafond par défaut est
+`INKLING_MAX_REQUEST_TOKENS=24000`, sous la fenêtre de 32 768 tokens afin de
+laisser la sortie et une marge tokenizer. Pendant un tour local, le hook
+`context` supprime les messages les plus anciens si un résultat d'outil dépasse
+le budget ; une tranche ne commence jamais sur un `toolResult` orphelin.
 
-`isSimplePrompt()` is the whole policy: a 300-character cap plus four regexes,
-covered by `inkling.test.ts`. Widening it is easy and deliberately blunt — a
-false positive costs answer quality (a 1.75 bpw model answers you), a false
-negative costs nothing.
+## Retour à Inkling
+
+Le GGUF Inkling n'est pas supprimé. Les sauvegardes de la machine de référence
+sont :
+
+- `~/.pi/agent/models.json.before-qwen` ;
+- `~/.pi/agent/settings.json.before-qwen` ;
+- `/data/llm/scripts/start-inkling-server.sh.before-qwen`.
+
+Pour un autre déploiement, il suffit de remettre l'ancien provider et les anciens
+scripts, puis de restaurer les valeurs `INKLING_PROVIDER`,
+`INKLING_MODEL_ID` et `INKLING_MAX_REQUEST_TOKENS=4500` si nécessaire.
+
+## Recherches associées
+
+- [`qwen3.5-benchmark.md`](qwen3.5-benchmark.md) : mesures et décision ;
+- [`modele-contexte-recherche.md`](modele-contexte-recherche.md) : comparaison
+  des modèles et calculs mémoire ;
+- [`magnitude-context-research.md`](magnitude-context-research.md) : pourquoi
+  Magnitude ne peut pas exécuter l'ancien GGUF Inkling.

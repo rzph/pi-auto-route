@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.5.1
+
+- Local add-on: the deployed Qwen provider had `reasoning: true` / `enable_thinking: true` in `~/.pi/agent/models.json` while the script and the benchmark prescribe non-thinking (the measured loop produced truncated answers at 2200 tokens). The example config and the deployed config now agree; the README spells out that both sides must match.
+- Reconciled the shipped router with the deployed one: `AUTO_START = false` is now in the repo too. A prompt never starts the server behind the user's back; `/local:start` or a manual model pick does. The two tests that assumed implicit warm-up were updated accordingly.
+- Added the Qwen3.5-4B switch notes (32k context, 20 tok/s, 3552 MiB VRAM, 24k routing ceiling) and the research reports behind it.
+
 ## 1.5.0
 
 - Per-turn cost refinement: once the tier is chosen, `cheapestAtLeastAsCapable` picks the cheapest model **for this exact context size** among those at or above the tier's capacity floor (the output-price proxy is untouched, so the difficulty decision can never be weakened). The estimate is `context tokens x input price + 2000 x output price`, with the catalog's large-context price tiers applied (pi-ai's `inputTokensAbove` rule, strictly greater). Unknown prices and ties keep the tier representative; cache reads are deliberately ignored (unknowable before the request, and ignoring them stays conservative).

@@ -1,15 +1,15 @@
 {
   "providers": {
-    "inkling-local": {
-      "name": "Inkling Local",
+    "qwen-local": {
+      "name": "Qwen Local",
       "baseUrl": "http://127.0.0.1:8080/v1",
       "api": "openai-completions",
       "apiKey": "local",
       "authHeader": false,
       "models": [
         {
-          "id": "inkling-2-mini-iq1m",
-          "name": "Inkling 2 Mini IQ1_M (local)",
+          "id": "qwen3.5-4b-q4_k_m",
+          "name": "Qwen3.5 4B Q4_K_M (local)",
           "reasoning": false,
           "input": [
             "text"
@@ -20,12 +20,12 @@
             "cacheRead": 0,
             "cacheWrite": 0
           },
-          "contextWindow": 6144,
-          "maxTokens": 1300,
+          "contextWindow": 32768,
+          "maxTokens": 4096,
           "compat": {
             "thinkingFormat": "chat-template",
             "chatTemplateKwargs": {
-              "reasoning_effort": "low"
+              "enable_thinking": false
             },
             "supportsReasoningEffort": false
           }

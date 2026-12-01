@@ -1,5 +1,6 @@
 /**
- * Tests for the Inkling local router: the prompt gate, and the state machine
+ * Tests for the local Qwen router: the prompt gate, the request-size guard
+ * that keeps a long session off a 32768-token server, and the state machine
  * that owns the model/tool switches (the parts that broke at runtime before
  * ever reaching a type check).
  *
@@ -13,14 +14,20 @@ import assert from "node:assert/strict";
 process.env.INKLING_PORT = "8"; // nothing listens on a reserved port
 process.env.INKLING_READY_TIMEOUT_MS = "200";
 
-const { default: inklingRouter, isSimplePrompt } = await import("./inkling/inkling-auto-router.ts");
+const {
+	default: inklingRouter,
+	isSimplePrompt,
+	contextFitsInkling,
+	estimateLocalPromptTokens,
+} = await import("./inkling/inkling-auto-router.ts");
 
 // --- Fakes -------------------------------------------------------------------
 
-const INKLING = { provider: "inkling-local", id: "inkling-2-mini-iq1m" };
+const INKLING = { provider: "qwen-local", id: "qwen3.5-4b-q4_k_m" };
 const REMOTE = { provider: "opencode-go", id: "gemini-4-argon" };
 const GOOGLE = { provider: "google", id: "gemini-4-hydrogen" };
 const ALL_TOOLS = ["read", "bash", "edit", "write"];
+const CLOUD_TOOLS = ["read", "bash", "edit", "write", "codemode", "mcp__spotify__play"];
 
 /**
  * A fake pi that behaves like the real one on the point that matters: setModel
@@ -32,11 +39,15 @@ function fakePi() {
 	const commands: Record<string, (args: string, ctx: FakeCtx) => Promise<unknown>> = {};
 	const state = {
 		model: REMOTE as { provider: string; id: string },
-		tools: [...ALL_TOOLS],
+		tools: [...CLOUD_TOOLS],
 		execs: [] as string[][],
 		notices: [] as string[],
 		/** scripted answers for /health, last one repeats */
 		health: [503] as number[],
+		contextTokens: 200 as number | null,
+		projectedMessages: [] as unknown[],
+		/** the prompt string pi reports for the current loadout */
+		systemPrompt: "<docs>\nPi documentation\n</docs>",
 	};
 	const pi = {
 		on(event: string, fn: (e: any, c: any) => Promise<unknown>) {
@@ -65,6 +76,9 @@ function fakePi() {
 		ui: { notify: (msg: string, level?: string) => void };
 		model: { provider: string; id: string };
 		modelRegistry: { find: (p: string, id: string) => unknown };
+		getContextUsage: () => { tokens: number | null; contextWindow: number; percent: number | null };
+		sessionManager: { buildSessionProjection: () => { messages: unknown[] } };
+		getSystemPrompt: () => string;
 		signal?: AbortSignal;
 	};
 	const ctx = (): FakeCtx => ({
@@ -76,9 +90,20 @@ function fakePi() {
 			find: (provider, id) =>
 				[INKLING, REMOTE, GOOGLE].find((m) => m.provider === provider && m.id === id),
 		},
+		getContextUsage: () => ({
+			tokens: state.contextTokens,
+			contextWindow: 200_000,
+			percent: state.contextTokens === null ? null : (state.contextTokens / 200_000) * 100,
+		}),
+		sessionManager: {
+			buildSessionProjection: () => ({ messages: state.projectedMessages }),
+		},
+		getSystemPrompt: () => state.systemPrompt,
 	});
 	const fire = async (event: string, payload: Record<string, unknown>, c = ctx()) => {
-		for (const fn of handlers[event] || []) await fn({ type: event, ...payload }, c);
+		let last: unknown;
+		for (const fn of handlers[event] || []) last = await fn({ type: event, ...payload }, c);
+		return last as any;
 	};
 	inklingRouter(pi as never);
 	return { pi, ctx, commands, handlers, fire, state };
@@ -99,7 +124,13 @@ function stubHealth(state: { health: number[] }) {
 	};
 }
 
-const userTurn = (prompt: string) => ({ messageType: "user", prompt, systemPrompt: "" }) as never;
+const userTurn = (prompt: string) =>
+	({
+		messageType: "user",
+		prompt,
+		systemPrompt: "",
+		systemPromptOptions: { skills: [{ name: "herdr" }] },
+	}) as never;
 
 // --- Prompt gate -------------------------------------------------------------
 
@@ -113,12 +144,22 @@ test("empty input and slash commands never route", () => {
 	assert.equal(isSimplePrompt(""), false);
 	assert.equal(isSimplePrompt("   "), false);
 	assert.equal(isSimplePrompt("/model"), false);
-	assert.equal(isSimplePrompt("/inkling stop"), false);
+	assert.equal(isSimplePrompt("/local:stop"), false);
 });
 
-test("anything tool-shaped stays on the cloud model", () => {
+test("read-only file tasks are local material", () => {
 	for (const p of [
 		"lis le fichier README.md",
+		"lis /tmp/test.txt",
+		"read package.json",
+		"montre le contenu de ~/notes.md",
+	]) {
+		assert.ok(isSimplePrompt(p), `expected simple: ${p}`);
+	}
+});
+
+test("write/bash/run tasks stay on the cloud model", () => {
+	for (const p of [
 		"corrige le bug dans /home/rzph/projet/src/main.ts",
 		"```js\nconsole.log(1)\n```",
 		"run the tests",
@@ -137,19 +178,65 @@ test("length cap", () => {
 
 // --- Routing state machine ---------------------------------------------------
 
-test("a simple prompt routes to Inkling with no tools, and the session is handed back", async () => {
+test("a simple prompt routes to Inkling on the built-in tools, and the session is handed back", async () => {
 	const { fire, state } = fakePi();
 	state.health = [200];
 	const restore = stubHealth(state);
 	try {
 		await fire("session_start", {});
-		await fire("before_agent_start", userTurn("bonjour"));
+		const turn = userTurn("bonjour") as any;
+		await fire("before_agent_start", turn);
 		assert.deepEqual(state.model, INKLING, "the local model answers the simple turn");
-		assert.deepEqual(state.tools, [], "the tool prompt must not be sent: it exceeds 4096 tokens");
+		assert.deepEqual(
+			state.tools,
+			ALL_TOOLS,
+			"only the four built-ins fit the local window; extension and MCP tools must go",
+		);
+		assert.deepEqual(turn.systemPromptOptions.skills, [], "skills are stripped for the local turn");
 
 		await fire("agent_settled", {});
 		assert.deepEqual(state.model, REMOTE, "the session goes back on its own");
-		assert.deepEqual(state.tools, ALL_TOOLS, "and keeps its tools");
+		assert.deepEqual(state.tools, CLOUD_TOOLS, "and keeps its full tool set");
+	} finally {
+		restore();
+	}
+});
+
+test("a simple prompt stays on the main model when session context exceeds the local window", async () => {
+	const { fire, state } = fakePi();
+	state.health = [200];
+	state.contextTokens = 50_000; // long session history
+	const restore = stubHealth(state);
+	try {
+		await fire("session_start", {});
+		const turn = userTurn("pourquoi pi-auto-route utilise la regex ?") as any;
+		await fire("before_agent_start", turn);
+		assert.deepEqual(
+			state.model,
+			REMOTE,
+			"routing 50k tokens to a 32768-token server would fail with 400 exceed_context_size_error",
+		);
+		assert.deepEqual(state.tools, CLOUD_TOOLS);
+		assert.equal(turn.systemPromptOptions.skills.length, 1);
+	} finally {
+		restore();
+	}
+});
+
+test("post-compaction unknown usage falls back to projected message size", async () => {
+	const { ctx, fire, state } = fakePi();
+	state.health = [200];
+	state.contextTokens = null; // right after compaction on the main model (keepRecentTokens: 20000)
+	state.projectedMessages = [
+		{ role: "compactionSummary", summary: "s".repeat(90_000) },
+		{ role: "user", content: "u".repeat(100_000) },
+	];
+	const restore = stubHealth(state);
+	try {
+		assert.equal(contextFitsInkling(ctx() as never, "bonjour"), false);
+		await fire("session_start", {});
+		await fire("before_agent_start", userTurn("bonjour"));
+		assert.deepEqual(state.model, REMOTE, "post-compaction history (~47.5k tokens) must not route locally");
 	} finally {
 		restore();
 	}
@@ -163,32 +250,56 @@ test("a complex prompt is never routed, and cancels an earlier local routing", a
 		await fire("session_start", {});
 		await fire("before_agent_start", userTurn("reprends le projet et corrige le build"));
 		assert.deepEqual(state.model, REMOTE);
-		assert.deepEqual(state.tools, ALL_TOOLS);
+		assert.deepEqual(state.tools, CLOUD_TOOLS);
 
 		await fire("before_agent_start", userTurn("bonjour"));
 		await fire("before_agent_start", userTurn("maintenant patch le fichier de config"));
 		assert.deepEqual(state.model, REMOTE, "the follow-up leaves Inkling before the turn runs");
-		assert.deepEqual(state.tools, ALL_TOOLS);
+		assert.deepEqual(state.tools, CLOUD_TOOLS);
 	} finally {
 		restore();
 	}
 });
 
-test("a cold server is warmed up in the background, without moving the current turn", async () => {
-	const { fire, state } = fakePi();
+test("the request-size guard measures the local prompt, not the cloud one", () => {
+	// A real trusted-project prompt: tools listing + skills + docs.
+	const cloudPrompt = [
+		"You are a coding assistant running inside pi.",
+		"<tools>\n- read: Read file contents\n- codemode: Run JavaScript that calls other tools\n</tools>",
+		"<available_skills>\n" + "x".repeat(14_000) + "\n</available_skills>",
+		"Additional tools may be available.\n",
+		"<docs>\nMain documentation: /home/rzph/.pi/agent/install/releases/1.6.0/README.md\n</docs>",
+		"<project_instructions path=\"/home/rzph/.pi/agent/AGENTS.md\">\n" +
+			"Réponds toujours en français.\n".repeat(30) +
+			"</project_instructions>",
+	].join("\n\n");
+
+	const local = estimateLocalPromptTokens(cloudPrompt);
+	assert.ok(local < 1_500, `the stripped prompt must cost ~1k tokens, got ${local}`);
+	assert.ok(
+		Math.ceil(cloudPrompt.length / 4) > 3_500,
+		"the cloud prompt is what the guard must not charge the local slot for",
+	);
+});
+
+test("a cold server is never launched by a prompt: /local:start owns that decision", async () => {
+	const { fire, state, commands } = fakePi();
 	state.health = [0]; // cold: nothing listens
 	const restore = stubHealth(state);
 	try {
 		await fire("session_start", {});
 		await fire("before_agent_start", userTurn("bonjour"));
-		assert.deepEqual(state.model, REMOTE, "the turn is not stalled by a model load of ~2 min");
-		assert.deepEqual(state.tools, ALL_TOOLS);
-		await new Promise((r) => setTimeout(r, 50)); // the launch is fire-and-forget
-		assert.equal(state.execs.length, 1, "the start script was invoked once");
-		assert.match(state.execs[0].join(" "), /start-inkling-server\.sh/);
+		assert.deepEqual(state.model, REMOTE, "no automatic model load behind the user's back");
+		assert.deepEqual(state.tools, CLOUD_TOOLS);
+		await new Promise((r) => setTimeout(r, 50));
+		assert.equal(state.execs.length, 0, "a prompt never starts the server");
 
-		// warm now: the NEXT simple prompt is the one that goes local
-		state.health = [200];
+		// Once started explicitly, the NEXT simple prompt goes local.
+		restore(); // reset the /health call counter before the explicit start
+		const restore2 = stubHealth(state);
+		state.health = [0, 200];
+		await commands["local:start"]("", ctxOf({ state }));
+		assert.equal(state.execs.length, 1, "the explicit command started it once");
 		await fire("before_agent_start", userTurn("merci"));
 		assert.deepEqual(state.model, INKLING);
 	} finally {
@@ -196,20 +307,20 @@ test("a cold server is warmed up in the background, without moving the current t
 	}
 });
 
-test("a manual pick of Inkling keeps the session, but still strips the tools", async () => {
+test("a manual pick of Inkling keeps the session, and gives it the built-in tools", async () => {
 	const { pi, fire, state } = fakePi();
 	state.health = [200];
 	const restore = stubHealth(state);
 	try {
 		await fire("session_start", {});
 		await pi.setModel(INKLING); // /model → Inkling
-		assert.deepEqual(state.tools, [], "the tools never fit this model");
+		assert.deepEqual(state.tools, ALL_TOOLS, "the full loadout never fits, the four built-ins do");
 
 		await fire("before_agent_start", userTurn("reprends le projet et corrige le build"));
 		assert.deepEqual(state.model, INKLING, "a deliberate selection is not overridden");
 
 		await pi.setModel(REMOTE);
-		assert.deepEqual(state.tools, ALL_TOOLS, "leaving Inkling by hand restores the tools");
+		assert.deepEqual(state.tools, CLOUD_TOOLS, "leaving Inkling by hand restores the tools");
 	} finally {
 		restore();
 	}
@@ -222,13 +333,13 @@ test("the tool set is restored even when the user switches models mid-flight", a
 	try {
 		await fire("session_start", {});
 		await fire("before_agent_start", userTurn("bonjour"));
-		assert.deepEqual(state.tools, []);
+		assert.deepEqual(state.tools, ALL_TOOLS);
 		await pi.setModel(GOOGLE); // manual escape hatch
 		assert.deepEqual(state.model, GOOGLE);
 		assert.deepEqual(
 			state.tools,
-			ALL_TOOLS,
-			"a switch captured while the tools were stripped must not stick",
+			CLOUD_TOOLS,
+			"a switch captured while the tools were narrowed must not stick",
 		);
 		await fire("agent_settled", {}); // no-op, must not clobber the manual choice
 		assert.deepEqual(state.model, GOOGLE);
@@ -237,7 +348,50 @@ test("the tool set is restored even when the user switches models mid-flight", a
 	}
 });
 
-test("/inkling stop runs the stop script; a server we did not start survives the session", async () => {
+test("a local turn whose tool results blow the window is windowed, not rejected", async () => {
+	const { fire, state } = fakePi();
+	state.health = [200];
+	const restore = stubHealth(state);
+	const big = (n: number) => "x".repeat(n);
+	const messages = [
+		{ role: "user", content: big(4_000) },
+		{ role: "assistant", content: [{ type: "toolCall", name: "read", arguments: { path: big(60) } }] },
+		{ role: "toolResult", content: big(120_000) }, // ~30k tokens: over the request budget
+		{ role: "assistant", content: [{ type: "text", text: "voici le fichier" }] },
+	];
+	try {
+		await fire("session_start", {});
+		await fire("before_agent_start", userTurn("bonjour"));
+		assert.deepEqual(state.model, INKLING, "on Inkling, so the window hook is armed");
+
+		const result = await fire("context", { messages });
+		assert.ok(result?.messages, "the handler rewrote the request");
+		assert.ok(
+			!result.messages.some((m: any) => m.role === "toolResult"),
+			"the oversized tool result must not be sent",
+		);
+		assert.notEqual(result.messages[0].role, "toolResult", "a slice never starts on an orphan result");
+		assert.equal(result.messages.at(-1).role, "assistant", "the newest message always survives");
+	} finally {
+		restore();
+	}
+});
+
+test("the cloud request is never windowed: only the local model has a small slot", async () => {
+	const { fire, state } = fakePi();
+	const restore = stubHealth(state);
+	try {
+		await fire("session_start", {});
+		const result = await fire("context", {
+			messages: [{ role: "user", content: "x".repeat(400_000) }],
+		});
+		assert.equal(result, undefined, "a normal model keeps its full history untouched");
+	} finally {
+		restore();
+	}
+});
+
+test("/local:stop runs the stop script; a server we did not start survives the session", async () => {
 	const { commands, fire, state } = fakePi();
 	state.health = [0];
 	const restore = stubHealth(state);
@@ -246,23 +400,37 @@ test("/inkling stop runs the stop script; a server we did not start survives the
 		await fire("session_shutdown", { reason: "quit" });
 		assert.equal(state.execs.length, 0, "an externally started server is not killed on exit");
 
-		await commands.inkling("stop", ctxOf({ state }));
+		await commands["local:stop"]("", ctxOf({ state }));
 		assert.match(state.execs.at(-1)?.join(" ") ?? "", /stop-inkling-server\.sh/);
 	} finally {
 		restore();
 	}
 });
 
-test("reloading a session does not kill the server", async () => {
+test("/local:start is a dedicated pi command that launches and waits for the server", async () => {
+	const { commands, state } = fakePi();
+	state.health = [0, 200];
+	const restore = stubHealth(state);
+	try {
+		await commands["local:start"]("", ctxOf({ state }));
+		assert.equal(state.execs.length, 1);
+		assert.match(state.execs[0].join(" "), /start-inkling-server\.sh/);
+	} finally {
+		restore();
+	}
+});
+
+test("reloading a session does not kill the server, and does not restart it", async () => {
 	const { fire, state } = fakePi();
 	state.health = [0];
 	const restore = stubHealth(state);
 	try {
 		await fire("session_start", {});
-		await fire("before_agent_start", userTurn("bonjour")); // this extension starts the server
-		assert.equal(state.execs.length, 1);
+		await fire("before_agent_start", userTurn("bonjour"));
+		await new Promise((r) => setTimeout(r, 50));
+		assert.equal(state.execs.length, 0, "no implicit start on session restore either");
 		await fire("session_shutdown", { reason: "reload" });
-		assert.equal(state.execs.length, 1, "pi is coming back, the 2-minute load stays paid for");
+		assert.equal(state.execs.length, 0, "a reload must not kill what the user started");
 	} finally {
 		restore();
 	}

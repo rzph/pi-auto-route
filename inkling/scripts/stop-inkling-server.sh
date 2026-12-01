@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Stop the Inkling llama-server started by start-inkling-server.sh.
+# Stop the local Qwen llama-server started by start-inkling-server.sh.
 set -uo pipefail
 
 PORT=${INKLING_PORT:-8080}
-MODEL=${INKLING_MODEL:-/data/llm/inkling/Inkling-2-Mini-AD-IQ1_M.gguf}
+MODEL=${INKLING_MODEL:-/data/llm/qwen/Qwen3.5-4B-Q4_K_M.gguf}
 LOG=${INKLING_LOG:-${MODEL%/*}/server.log}
 PIDFILE=${LOG%.*}.pid
 
