@@ -1,17 +1,19 @@
 /**
- * inkling-auto-router — routes short, chat-shaped prompts to a local llama.cpp
- * server (Qwen3.5-4B Q4_K_M, a 32768-token slot), then hands the session back
- * to the previous model. The historical file and environment names are kept so
- * existing installations only need to replace the model configuration.
+ * local-model-router — routes short, chat-shaped prompts to a local llama.cpp
+ * server (Qwen3.5-4B Q4_K_M, a 32768-token slot by default), then hands the
+ * session back to the previous model. Neither the model nor the provider is
+ * hardcoded: set LOCAL_PROVIDER / LOCAL_MODEL_ID to route to any other local
+ * llama.cpp endpoint. The historical INKLING_* environment names still work as
+ * aliases so existing installations do not break.
  *
  * Companion to auto-route: auto-route chooses the right cloud model per turn;
  * this extension takes the trivial prompts off the cloud entirely. It stays out
  * of `pi.extensions` on purpose — without the local server it would do nothing
- * but warn. Setup: see inkling/README.md.
+ * but warn. Setup: see local-model/README.md.
  *
- * Invariant: while the local Qwen is the current model the loadout is narrowed
+ * Invariant: while a local model is current the loadout is narrowed
  * to pi's four built-ins (read, bash, edit, write) and `<available_skills>` is
- * emptied. Qwen is therefore able to look something up or write a file when
+ * emptied. It is therefore able to look something up or write a file when
  * selected on purpose; auto-routing still keeps work verbs on the cloud model,
  * while allowing short read-only tasks. A restore point holds the model and the
  * tool set to go back to; both sides live in one place, the `model_select`
@@ -19,11 +21,11 @@
  * set the session started with is the safety net for a session restored
  * directly on the local model, where pi emits no model_select.
  *
- * The request-size guard is what keeps a long session alive: `contextFitsInkling`
+ * The request-size guard is what keeps a long session alive: `contextFitsLocal`
  * adds the stripped prompt, the conversation history (from `ctx.getContextUsage()`,
  * or estimated from the projected messages when usage is unknown — right after a
  * compaction) and the new prompt, and refuses to route over
- * `INKLING_MAX_REQUEST_TOKENS` (24 000: the 32768 slot minus pi's output
+ * `LOCAL_MAX_REQUEST_TOKENS` (24 000 by default: the 32768 slot minus pi's output
  * reservation and a conservative tokenizer slack). Without it a routed turn
  * dies with `400 exceed_context_size_error`, and pi's overflow recovery can ask
  * the same local model to compact with an oversized `keepRecentTokens`.
@@ -38,7 +40,7 @@
  * The window is deliberately not the model's own limit: pi reserves
  * max(4096, 15 % of the input) tokens of output headroom, so a too small
  * `contextWindow` in models.json yields `max_completion_tokens: 1` and an
- * silently empty answer. See inkling/README.md.
+ * silently empty answer. See local-model/README.md.
  */
 
 import type { Api, Model } from "@earendil-works/pi-ai";
@@ -46,22 +48,22 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 
 // --- Configuration (env-overridable) ---------------------------------------
 
-const PORT = Number(process.env.INKLING_PORT ?? 8080);
+const PORT = Number(process.env.LOCAL_PORT ?? process.env.INKLING_PORT ?? 8080);
 const SERVER_URL = `http://127.0.0.1:${PORT}`;
-const PROVIDER = process.env.INKLING_PROVIDER ?? "qwen-local";
-const MODEL_ID = process.env.INKLING_MODEL_ID ?? "qwen3.5-4b-q4_k_m";
-const START_SCRIPT = process.env.INKLING_START_SCRIPT ?? "/data/llm/scripts/start-inkling-server.sh";
-const STOP_SCRIPT = process.env.INKLING_STOP_SCRIPT ?? "/data/llm/scripts/stop-inkling-server.sh";
-const READY_TIMEOUT_MS = Number(process.env.INKLING_READY_TIMEOUT_MS ?? 180_000); // ~1-2 min here
+const PROVIDER = process.env.LOCAL_PROVIDER ?? process.env.INKLING_PROVIDER ?? "qwen-local";
+const MODEL_ID = process.env.LOCAL_MODEL_ID ?? process.env.INKLING_MODEL_ID ?? "qwen3.5-4b-q4_k_m";
+const START_SCRIPT = process.env.LOCAL_START_SCRIPT ?? process.env.INKLING_START_SCRIPT ?? "/data/llm/scripts/start-local-server.sh";
+const STOP_SCRIPT = process.env.LOCAL_STOP_SCRIPT ?? process.env.INKLING_STOP_SCRIPT ?? "/data/llm/scripts/stop-local-server.sh";
+const READY_TIMEOUT_MS = Number(process.env.LOCAL_READY_TIMEOUT_MS ?? process.env.INKLING_READY_TIMEOUT_MS ?? 180_000); // ~1-2 min here
 const POLL_MS = 2_000;
 /**
  * Hard ceiling on the local request size: the `-c 32768` slot minus the answer
  * budget (`maxTokens: 4096` in models.json) and a conservative margin for pi's
  * output reservation and tokenizer slack (chars/4 under-counts JSON, paths and
- * accented French). INKLING_MAX_REQUEST_TOKENS keeps its historical name so
- * existing deployments can override it without renaming their environment.
+ * accented French). The historical INKLING_MAX_REQUEST_TOKENS is accepted as
+ * an alias when LOCAL_MAX_REQUEST_TOKENS is not set.
  */
-const MAX_REQUEST_TOKENS = Number(process.env.INKLING_MAX_REQUEST_TOKENS ?? 24_000);
+const MAX_REQUEST_TOKENS = Number(process.env.LOCAL_MAX_REQUEST_TOKENS ?? process.env.INKLING_MAX_REQUEST_TOKENS ?? 24_000);
 /**
  * Auto-start of the local server. Disabled: prompts never launch the start
  * script on their own any more — start it with /local:start, or pick the local
@@ -77,9 +79,9 @@ const BASE_TOOLS = ["read", "bash", "edit", "write"] as const;
 // --- Prompt & context classification -----------------------------------------
 
 /**
- * Whether the local Qwen can serve this prompt. The bar is not "is the task easy"
+ * Whether the local model can serve this prompt. The bar is not "is the task easy"
  * (auto-route's call) but "is this a chat turn": a short question with no code,
- * no work verbs (edit/write/bash/run). Read-only file tasks are allowed; Qwen
+ * no work verbs (edit/write/bash/run). Read-only file tasks are allowed; the local model
  * can read them and they fit the window.
  */
 export function isSimplePrompt(prompt: string): boolean {
@@ -149,7 +151,7 @@ export function estimateLocalPromptTokens(systemPrompt: string): number {
  * budget. Without this check a session that grew past the window returns
  * `400 exceed_context_size_error`, and overflow recovery can fail the same way.
  */
-export function contextFitsInkling(
+export function contextFitsLocal(
 	ctx: ExtensionContext,
 	prompt = "",
 	systemPrompt = "",
@@ -195,7 +197,7 @@ export default function (pi: ExtensionAPI) {
 	let autoRouted = false;
 	let startedByUs = false;
 
-	const isInkling = (m?: Model<Api> | null): boolean => !!m && m.provider === PROVIDER && m.id === MODEL_ID;
+	const isLocalModel = (m?: Model<Api> | null): boolean => !!m && m.provider === PROVIDER && m.id === MODEL_ID;
 
 	/** pi.setModel throws when the provider has no credentials. */
 	async function setModel(model: Model<Api>): Promise<boolean> {
@@ -206,12 +208,12 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
-	async function leaveInkling(ctx: ExtensionContext): Promise<void> {
+	async function leaveLocalModel(ctx: ExtensionContext): Promise<void> {
 		autoRouted = false;
 		const { model, tools } = restore;
 		restore = {}; // first: the model_select this triggers is then a no-op
 		// Fall back to the configured default when there is no recorded model (a
-		// session restored directly on Inkling) or when it left the catalog.
+		// session restored directly on the local model) or when it left the catalog.
 		const target =
 			(model && ctx.modelRegistry.find(model.provider, model.id)) ?? defaultFromSettings(ctx);
 		if (target && (await setModel(target))) pi.setActiveTools(tools ?? sessionTools);
@@ -221,7 +223,7 @@ export default function (pi: ExtensionAPI) {
 		const { defaultProvider, defaultModel } = pi.getSettings();
 		if (!defaultProvider || !defaultModel) return undefined;
 		const found = ctx.modelRegistry.find(defaultProvider, defaultModel);
-		return isInkling(found) ? undefined : found;
+		return isLocalModel(found) ? undefined : found;
 	}
 
 	/**
@@ -235,28 +237,28 @@ export default function (pi: ExtensionAPI) {
 		if (state === "ready") return true;
 		if (state === "starting") return mode === "wait" ? waitForReady(READY_TIMEOUT_MS) : false;
 
-		ctx.ui.notify("Démarrage du serveur Qwen local…", "info");
+		ctx.ui.notify("Démarrage du serveur local…", "info");
 		let result;
 		try {
 			result = await pi.exec("bash", [START_SCRIPT], { signal: ctx.signal, timeout: 30_000 });
 		} catch (e) {
-			ctx.ui.notify(`Démarrage Qwen impossible : ${e instanceof Error ? e.message : e}`, "error");
+			ctx.ui.notify(`Démarrage du serveur local impossible : ${e instanceof Error ? e.message : e}`, "error");
 			return false;
 		}
 		if (result.code !== 0) {
-			ctx.ui.notify(`Démarrage Qwen impossible : ${result.stderr.trim() || `code ${result.code}`}`, "error");
+			ctx.ui.notify(`Démarrage du serveur local impossible : ${result.stderr.trim() || `code ${result.code}`}`, "error");
 			return false;
 		}
 		startedByUs = result.stdout.includes("launched"); // "already-running" is not ours to kill
 
 		if (mode === "background") {
 			void waitForReady(READY_TIMEOUT_MS).then((ok) =>
-				ctx.ui.notify(ok ? "Serveur Qwen prêt" : "Qwen : chargement trop long", ok ? "info" : "warning"),
+				ctx.ui.notify(ok ? "Serveur local prêt" : "Serveur local : chargement trop long", ok ? "info" : "warning"),
 			);
 			return false;
 		}
 		const ok = await waitForReady(READY_TIMEOUT_MS);
-		ctx.ui.notify(ok ? "Serveur Qwen prêt" : "Serveur Qwen indisponible", ok ? "info" : "error");
+		ctx.ui.notify(ok ? "Serveur local prêt" : "Serveur local indisponible", ok ? "info" : "error");
 		return ok;
 	}
 
@@ -264,56 +266,56 @@ export default function (pi: ExtensionAPI) {
 		try {
 			await pi.exec("bash", [STOP_SCRIPT], { timeout: 15_000 });
 			startedByUs = false;
-			ctx.ui.notify("Serveur Qwen arrêté", "info");
+			ctx.ui.notify("Serveur local arrêté", "info");
 		} catch (e) {
 			ctx.ui.notify(`Arrêt impossible : ${e instanceof Error ? e.message : e}`, "error");
 		}
 	}
 
 	pi.registerCommand("local:start", {
-		description: "Démarrer le serveur Qwen local et attendre qu'il soit prêt",
+		description: "Démarrer le serveur local et attendre qu'il soit prêt",
 		handler: async (_args, ctx) => {
 			await ensureServer(ctx, "wait");
 		},
 	});
 
 	pi.registerCommand("local:stop", {
-		description: "Arrêter le serveur Qwen local",
+		description: "Arrêter le serveur local",
 		handler: async (_args, ctx) => stopServer(ctx),
 	});
 
 	pi.registerCommand("local:status", {
-		description: "Afficher l'état du serveur Qwen local",
+		description: "Afficher l'état du serveur local",
 		handler: async (_args, ctx) => {
 			const s = await serverState(SERVER_URL, 3_000);
 			const label = s === "ready" ? "prêt" : s === "starting" ? "chargement en cours" : "arrêté";
-			ctx.ui.notify(`Qwen : ${label}`, "info");
+			ctx.ui.notify(`Serveur local : ${label}`, "info");
 		},
 	});
 
-	// Single home for the invariant: entering Inkling saves the restore point and
+	// Single home for the invariant: entering the local model saves the restore point and
 	// narrows the loadout to the built-ins; leaving it, by any path, puts the
 	// session's own tools back.
 	pi.on("model_select", async (event, ctx) => {
-		if (isInkling(event.model)) {
-			if (isInkling(event.previousModel)) return; // already on Inkling
+		if (isLocalModel(event.model)) {
+			if (isLocalModel(event.previousModel)) return; // already on the local model
 			restore = { model: event.previousModel, tools: pi.getActiveTools() };
 			pi.setActiveTools([...BASE_TOOLS]);
 			if (await ensureServer(ctx, "wait")) return;
-			ctx.ui.notify("Qwen indisponible, retour au modèle précédent", "warning");
-			await leaveInkling(ctx);
+			ctx.ui.notify("Serveur local indisponible, retour au modèle précédent", "warning");
+			await leaveLocalModel(ctx);
 			return;
 		}
 		if (restore.tools) pi.setActiveTools(restore.tools);
 		restore = {};
-		autoRouted = false; // whoever left Inkling, the local turn is over
+		autoRouted = false; // whoever left the local model, the local turn is over
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
 		sessionTools = pi.getActiveTools();
 		restore = {};
 		autoRouted = false;
-		if (isInkling(ctx.model)) {
+		if (isLocalModel(ctx.model)) {
 			// pi restored the selection without emitting model_select.
 			pi.setActiveTools([...BASE_TOOLS]);
 			if (AUTO_START) void ensureServer(ctx, "background");
@@ -325,9 +327,9 @@ export default function (pi: ExtensionAPI) {
 		const canRoute =
 			event.messageType === "user" &&
 			isSimplePrompt(prompt) &&
-			contextFitsInkling(ctx, prompt, event.systemPrompt);
+			contextFitsLocal(ctx, prompt, event.systemPrompt);
 
-		if (!isInkling(ctx.model)) {
+		if (!isLocalModel(ctx.model)) {
 			if (!canRoute) return;
 			if ((await serverState()) !== "ready") {
 				if (AUTO_START) void ensureServer(ctx, "background"); // warm up for the next prompt
@@ -339,7 +341,7 @@ export default function (pi: ExtensionAPI) {
 			} else if (await setModel(local)) {
 				autoRouted = true; // model_select stripped the tools
 				event.systemPromptOptions.skills = [];
-				ctx.ui.notify("Requête simple → Qwen local", "info");
+				ctx.ui.notify("Requête simple → modèle local", "info");
 			}
 			return;
 		}
@@ -347,7 +349,7 @@ export default function (pi: ExtensionAPI) {
 		// Already local: an auto-routed turn leaves on a complex/heavy follow-up or a
 		// dead server. A manual pick is kept, and the tools/skills stay stripped either way.
 		if (autoRouted && (!canRoute || (await serverState()) !== "ready")) {
-			await leaveInkling(ctx);
+			await leaveLocalModel(ctx);
 			return;
 		}
 		event.systemPromptOptions.skills = [];
@@ -355,17 +357,17 @@ export default function (pi: ExtensionAPI) {
 
 	// The local answer is in: hand the session back before the next turn.
 	pi.on("agent_settled", async (_event, ctx) => {
-		if (autoRouted) await leaveInkling(ctx);
+		if (autoRouted) await leaveLocalModel(ctx);
 	});
 
-	// Mid-turn window. Qwen keeps read/bash/edit/write, so one large tool result
+	// Mid-turn window. The local model keeps read/bash/edit/write, so one large tool result
 	// can exceed the remaining slot and trigger failed overflow recovery.
 	// Dropping the oldest messages keeps
 	// the request inside the window; pi re-adds the prompt and the tool
 	// declarations after this hook, and the slice never starts on a tool result,
 	// so no tool call is ever orphaned.
 	pi.on("context", async (event, ctx) => {
-		if (!isInkling(ctx.model) || event.messages.length === 0) return;
+		if (!isLocalModel(ctx.model) || event.messages.length === 0) return;
 		const budget = Math.max(0, MAX_REQUEST_TOKENS - estimateLocalPromptTokens(ctx.getSystemPrompt()));
 		const messages = event.messages;
 		let tokens = 0;

@@ -4,26 +4,26 @@
  * that owns the model/tool switches (the parts that broke at runtime before
  * ever reaching a type check).
  *
- * Run with:  node --test inkling.test.ts
+ * Run with:  node --test local-model.test.ts
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
 // The module reads its config at import time: point it at a test port and keep
 // the readiness loop short enough that a stray poll cannot hang the run.
-process.env.INKLING_PORT = "8"; // nothing listens on a reserved port
-process.env.INKLING_READY_TIMEOUT_MS = "200";
+process.env.LOCAL_PORT = "8"; // nothing listens on a reserved port
+process.env.LOCAL_READY_TIMEOUT_MS = "200";
 
 const {
-	default: inklingRouter,
+	default: localModelRouter,
 	isSimplePrompt,
-	contextFitsInkling,
+	contextFitsLocal,
 	estimateLocalPromptTokens,
-} = await import("./inkling/inkling-auto-router.ts");
+} = await import("./local-model/local-model-router.ts");
 
 // --- Fakes -------------------------------------------------------------------
 
-const INKLING = { provider: "qwen-local", id: "qwen3.5-4b-q4_k_m" };
+const LOCAL = { provider: "qwen-local", id: "qwen3.5-4b-q4_k_m" };
 const REMOTE = { provider: "opencode-go", id: "gemini-4-argon" };
 const GOOGLE = { provider: "google", id: "gemini-4-hydrogen" };
 const ALL_TOOLS = ["read", "bash", "edit", "write"];
@@ -88,7 +88,7 @@ function fakePi() {
 		},
 		modelRegistry: {
 			find: (provider, id) =>
-				[INKLING, REMOTE, GOOGLE].find((m) => m.provider === provider && m.id === id),
+				[LOCAL, REMOTE, GOOGLE].find((m) => m.provider === provider && m.id === id),
 		},
 		getContextUsage: () => ({
 			tokens: state.contextTokens,
@@ -105,7 +105,7 @@ function fakePi() {
 		for (const fn of handlers[event] || []) last = await fn({ type: event, ...payload }, c);
 		return last as any;
 	};
-	inklingRouter(pi as never);
+	localModelRouter(pi as never);
 	return { pi, ctx, commands, handlers, fire, state };
 }
 
@@ -178,7 +178,7 @@ test("length cap", () => {
 
 // --- Routing state machine ---------------------------------------------------
 
-test("a simple prompt routes to Inkling on the built-in tools, and the session is handed back", async () => {
+test("a simple prompt routes to the local model on the built-in tools, and the session is handed back", async () => {
 	const { fire, state } = fakePi();
 	state.health = [200];
 	const restore = stubHealth(state);
@@ -186,7 +186,7 @@ test("a simple prompt routes to Inkling on the built-in tools, and the session i
 		await fire("session_start", {});
 		const turn = userTurn("bonjour") as any;
 		await fire("before_agent_start", turn);
-		assert.deepEqual(state.model, INKLING, "the local model answers the simple turn");
+		assert.deepEqual(state.model, LOCAL, "the local model answers the simple turn");
 		assert.deepEqual(
 			state.tools,
 			ALL_TOOLS,
@@ -233,7 +233,7 @@ test("post-compaction unknown usage falls back to projected message size", async
 	];
 	const restore = stubHealth(state);
 	try {
-		assert.equal(contextFitsInkling(ctx() as never, "bonjour"), false);
+		assert.equal(contextFitsLocal(ctx() as never, "bonjour"), false);
 		await fire("session_start", {});
 		await fire("before_agent_start", userTurn("bonjour"));
 		assert.deepEqual(state.model, REMOTE, "post-compaction history (~47.5k tokens) must not route locally");
@@ -254,7 +254,7 @@ test("a complex prompt is never routed, and cancels an earlier local routing", a
 
 		await fire("before_agent_start", userTurn("bonjour"));
 		await fire("before_agent_start", userTurn("maintenant patch le fichier de config"));
-		assert.deepEqual(state.model, REMOTE, "the follow-up leaves Inkling before the turn runs");
+		assert.deepEqual(state.model, REMOTE, "the follow-up leaves the local model before the turn runs");
 		assert.deepEqual(state.tools, CLOUD_TOOLS);
 	} finally {
 		restore();
@@ -301,26 +301,26 @@ test("a cold server is never launched by a prompt: /local:start owns that decisi
 		await commands["local:start"]("", ctxOf({ state }));
 		assert.equal(state.execs.length, 1, "the explicit command started it once");
 		await fire("before_agent_start", userTurn("merci"));
-		assert.deepEqual(state.model, INKLING);
+		assert.deepEqual(state.model, LOCAL);
 	} finally {
 		restore();
 	}
 });
 
-test("a manual pick of Inkling keeps the session, and gives it the built-in tools", async () => {
+test("a manual manual pick of the local model keeps the session, and gives it the built-in tools", async () => {
 	const { pi, fire, state } = fakePi();
 	state.health = [200];
 	const restore = stubHealth(state);
 	try {
 		await fire("session_start", {});
-		await pi.setModel(INKLING); // /model → Inkling
+		await pi.setModel(LOCAL); // /model → the local model
 		assert.deepEqual(state.tools, ALL_TOOLS, "the full loadout never fits, the four built-ins do");
 
 		await fire("before_agent_start", userTurn("reprends le projet et corrige le build"));
-		assert.deepEqual(state.model, INKLING, "a deliberate selection is not overridden");
+		assert.deepEqual(state.model, LOCAL, "a deliberate selection is not overridden");
 
 		await pi.setModel(REMOTE);
-		assert.deepEqual(state.tools, CLOUD_TOOLS, "leaving Inkling by hand restores the tools");
+		assert.deepEqual(state.tools, CLOUD_TOOLS, "leaving the local model by hand restores the tools");
 	} finally {
 		restore();
 	}
@@ -362,7 +362,7 @@ test("a local turn whose tool results blow the window is windowed, not rejected"
 	try {
 		await fire("session_start", {});
 		await fire("before_agent_start", userTurn("bonjour"));
-		assert.deepEqual(state.model, INKLING, "on Inkling, so the window hook is armed");
+		assert.deepEqual(state.model, LOCAL, "on the local model, so the window hook is armed");
 
 		const result = await fire("context", { messages });
 		assert.ok(result?.messages, "the handler rewrote the request");
@@ -401,7 +401,7 @@ test("/local:stop runs the stop script; a server we did not start survives the s
 		assert.equal(state.execs.length, 0, "an externally started server is not killed on exit");
 
 		await commands["local:stop"]("", ctxOf({ state }));
-		assert.match(state.execs.at(-1)?.join(" ") ?? "", /stop-inkling-server\.sh/);
+		assert.match(state.execs.at(-1)?.join(" ") ?? "", /stop-local-server\.sh/);
 	} finally {
 		restore();
 	}
@@ -414,7 +414,7 @@ test("/local:start is a dedicated pi command that launches and waits for the ser
 	try {
 		await commands["local:start"]("", ctxOf({ state }));
 		assert.equal(state.execs.length, 1);
-		assert.match(state.execs[0].join(" "), /start-inkling-server\.sh/);
+		assert.match(state.execs[0].join(" "), /start-local-server\.sh/);
 	} finally {
 		restore();
 	}
@@ -440,6 +440,6 @@ function ctxOf(_deps: { state: unknown }) {
 	return {
 		ui: { notify: () => {} },
 		model: REMOTE,
-		modelRegistry: { find: () => INKLING },
+		modelRegistry: { find: () => LOCAL },
 	} as never;
 }

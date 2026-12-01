@@ -10,5 +10,5 @@
 		"allowImportingTsExtensions": true,
 		"types": ["node"]
 	},
-	"include": ["*.ts", "inkling/*.ts"]
+	"include": ["*.ts", "local-model/*.ts"]
 }

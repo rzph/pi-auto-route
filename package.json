@@ -1,6 +1,6 @@
 {
 	"name": "pi-auto-route",
-	"version": "1.5.1",
+	"version": "1.6.0",
 	"description": "A pi virtual model that routes each turn to the right physical model by task difficulty and adjusts the thinking level, plus an optional local-model router.",
 	"keywords": [
 		"pi-package",
@@ -19,7 +19,7 @@
 	},
 	"files": [
 		"auto-route.ts",
-		"inkling/",
+		"local-model/",
 		"README.md",
 		"CHANGELOG.md",
 		"LICENSE"

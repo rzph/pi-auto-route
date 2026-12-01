@@ -18,7 +18,7 @@ Then in pi: `/reload`, and pick **auto → auto** in the model selector (`/model
 - remove: `pi remove npm:pi-auto-route`
 - without npm: `pi install git:github.com/rzph/pi-auto-route`, or copy `auto-route.ts` into `~/.pi/agent/extensions/` by hand
 
-Optional add-on, not installed by `pi install`: [inkling/](inkling/README.md) routes short questions and read-only prompts to a local Qwen3.5-4B llama.cpp server (zero cost, offline, 32k context). Copy `inkling/inkling-auto-router.ts` into `~/.pi/agent/extensions/` to enable it.
+Optional add-on, not installed by `pi install`: [local-model/](local-model/README.md) routes short questions and read-only prompts to any local llama.cpp server (zero cost, offline; Qwen3.5-4B at 32k context in the tested setup). Copy `local-model/local-model-router.ts` into `~/.pi/agent/extensions/` to enable it; point `LOCAL_PROVIDER` / `LOCAL_MODEL_ID` at your own provider if it is not Qwen.
 
 Selecting `auto` starts at thinking `low`. That level is a **ceiling**, not a target: raise it with `shift+tab` when you want the router to think harder.
 
@@ -81,7 +81,7 @@ A model is excluded as free only when its pricing says 0; missing pricing means 
 Two files matter:
 
 - `auto-route.ts`: the tier router;
-- `inkling/inkling-auto-router.ts`: the optional local-model router (see [inkling/README.md](inkling/README.md)).
+- `local-model/local-model-router.ts`: the optional local-model router (see [local-model/README.md](local-model/README.md)).
 
 Everything is set at the top of `auto-route.ts`:
 

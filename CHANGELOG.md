@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.6.0
+
+- The local add-on is no longer named after a particular model: directory `inkling/` → `local-model/`, router `inkling-auto-router.ts` → `local-model-router.ts`, scripts `start/stop-local-server.sh`, test `local-model.test.ts`. The Qwen setup stays as the documented example, not the identity of the add-on.
+- `LOCAL_PROVIDER`, `LOCAL_MODEL_ID`, `LOCAL_PORT`, `LOCAL_START_SCRIPT`, `LOCAL_STOP_SCRIPT`, `LOCAL_MAX_REQUEST_TOKENS`, `LOCAL_LLAMA_DIR`, `LOCAL_MODEL`, `LOCAL_CTX`, `LOCAL_VK_DEVICE` and `LOCAL_LOG` are the new names. Every historical `INKLING_*` variable remains accepted as a fallback, so an existing install keeps working; the README has the migration table.
+- Renamed the exported helpers to `contextFitsLocal` / `isLocalModel` / `leaveLocalModel`, and made the user-facing messages model-agnostic. The only remaining `inkling` mentions are those compatibility aliases and the historical research notes.
+
 ## 1.5.1
 
 - Local add-on: the deployed Qwen provider had `reasoning: true` / `enable_thinking: true` in `~/.pi/agent/models.json` while the script and the benchmark prescribe non-thinking (the measured loop produced truncated answers at 2200 tokens). The example config and the deployed config now agree; the README spells out that both sides must match.
