@@ -18,7 +18,7 @@ Then in pi: `/reload`, and pick **auto → auto** in the model selector (`/model
 - remove: `pi remove npm:pi-auto-route`
 - without npm: `pi install git:github.com/rzph/pi-auto-route`, or copy `auto-route.ts` into `~/.pi/agent/extensions/` by hand
 
-Optional add-on, not installed by `pi install`: [inkling/](inkling/README.md) routes short tool-free prompts to a local llama.cpp model (zero cost, offline). Copy `inkling/inkling-auto-router.ts` into `~/.pi/agent/extensions/` to enable it.
+Optional add-on, not installed by `pi install`: [inkling/](inkling/README.md) routes short questions and read-only prompts to a local Qwen3.5-4B llama.cpp server (zero cost, offline, 32k context). Copy `inkling/inkling-auto-router.ts` into `~/.pi/agent/extensions/` to enable it.
 
 Selecting `auto` starts at thinking `low`. That level is a **ceiling**, not a target: raise it with `shift+tab` when you want the router to think harder.
 
@@ -51,9 +51,10 @@ On each turn, in order:
    - score < 0.3 — short follow-ups, quick questions → lightest tier, thinking `low`
 
    The two upper thresholds are deliberately high: a path plus one verb is a routine request, not a hard one, and should not buy an expensive model. The thresholds apply to the local score only; a classifier answer (light / standard / complex / heavy) maps straight onto the same four tiers with their thinking levels.
-3. **Hand off after the first edit.** The chosen model plans and makes the first `edit`/`write`; the turn continues on the lightest tier (see Usage).
-4. **Compaction and invisible summaries** always go to the lightest model — the token leak nobody sees.
-5. **Failover instead of a crash.** A timeout or overload (429/5xx) moves to the next model of the ladder. A **429 provider-quota** error — which pi treats as non-retryable, so the turn would die — is rewritten into a retryable one, and the router then avoids the **whole provider**: the turn continues on another provider instead. Permanent errors (400/404/410, and messages like "trains on request data" or "unsupported region") ban the model persistently. See `failover.test.ts`.
+3. **Pay the cheapest capable model for this exact turn.** The tier sets a capacity floor (output price as proxy, unchanged); among the models at or above that floor, the router picks the lowest *estimated turn cost*: `context tokens x input price + 2000 x output price`, including the providers' large-context price tiers (rates doubling past 200k tokens, for instance). On a short turn the output price dominates and the tier representative usually stays; on a long session the re-sent context dominates and a model with a cheaper input price wins — never a less capable one. Ties and unknown prices keep the tier representative.
+4. **Hand off after the first edit.** The chosen model plans and makes the first `edit`/`write`; the turn continues on the lightest tier (see Usage).
+5. **Compaction and invisible summaries** always go to the lightest model — the token leak nobody sees.
+6. **Failover instead of a crash.** A timeout or overload (429/5xx) moves to the next model of the ladder. A **429 provider-quota** error — which pi treats as non-retryable, so the turn would die — is rewritten into a retryable one, and the router then avoids the **whole provider**: the turn continues on another provider instead. Permanent errors (400/404/410, and messages like "trains on request data" or "unsupported region") ban the model persistently. See `failover.test.ts`.
 
 ### Free classifiers and borrowed keys
 

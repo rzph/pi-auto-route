@@ -6,6 +6,9 @@
  *   free models, training models (`contributor`) and retired generations
  *   (`gemini-2.5-*`);
  * - capacity tiers built at runtime (output cost as a proxy);
+ * - per-turn price refinement: within the chosen tier's capacity floor, the
+ *   cheapest model FOR THIS TURN wins (context tokens x input price, price
+ *   tiers at large contexts included) — never a less capable model;
  * - difficulty of each NEW turn: ONE classification when a classifier model is
  *   available (auto-detected from any provider with working credentials, free
  *   ones first); otherwise — or on any failure (no classifier, low
@@ -35,6 +38,7 @@ import type {
 	ClassifierModel,
 	Message,
 	Model,
+	ModelCostRates,
 	ModelThinkingLevel,
 } from "@earendil-works/pi-ai";
 import type {
@@ -337,18 +341,24 @@ function candidateModels(ctx: ExtensionContext): Model<Api>[] {
 	});
 }
 
-function buildTiers(ctx: ExtensionContext, avoid: string[] = []) {
+/** Candidates minus the turn-local `avoid` entries (all of them when the
+ *  filter would empty the pool: a banned-everything turn must still run). */
+function candidatePool(ctx: ExtensionContext, avoid: string[] = []): Model<Api>[] {
 	const allCandidates = candidateModels(ctx);
-	if (allCandidates.length === 0) {
-		throw new Error("auto-route: no candidate model available (check your API keys)");
-	}
 	const avoidSet = new Set(avoid);
 	// `avoid` holds either `provider/id` keys (one model) or a bare `provider`
 	// (whole provider, quota exhausted: all of its models would fail alike).
 	const filtered = allCandidates.filter(
 		(m) => !avoidSet.has(modelKey(m)) && !avoidSet.has(m.provider),
 	);
-	const pool = filtered.length > 0 ? filtered : allCandidates;
+	return filtered.length > 0 ? filtered : allCandidates;
+}
+
+function buildTiers(ctx: ExtensionContext, avoid: string[] = []) {
+	const pool = candidatePool(ctx, avoid);
+	if (pool.length === 0) {
+		throw new Error("auto-route: no candidate model available (check your API keys)");
+	}
 	const sorted = [...pool].sort((a, b) => {
 		// Unknown pricing ranks as mid cost so pricing-less models land in the
 		// middle tiers instead of being dumped into eco or promoted to frontier.
@@ -365,6 +375,87 @@ function buildTiers(ctx: ExtensionContext, avoid: string[] = []) {
 		standard: at(0.66),
 		eco: sorted[sorted.length - 1],
 	} as const;
+}
+
+// Per-turn cost refinement
+//
+// buildTiers ranks models by output price as a CAPABILITY proxy. That proxy is
+// left untouched here: the tier still comes from the difficulty. But the tier's
+// representative is not necessarily the cheapest way to serve THIS turn: on a
+// long session the re-sent context dominates the bill, so a model with equal or
+// higher output price but a cheaper input price wins on large contexts even
+// though it loses on short ones. The swap is deterministic, uses only catalog
+// prices, and can never pick a less capable model than the tier did.
+
+/** Output tokens assumed per turn (answer + some thinking): order of magnitude
+ *  only, the input side is what moves the ranking on real sessions. */
+const ESTIMATED_OUTPUT_TOKENS = 2_000;
+
+/** Rough token count of the conversation about to be re-sent (chars / 4, the
+ *  convention pi itself uses for budgets). JSON for block content: slightly
+ *  overestimates text, which cancels the ignored system prompt. */
+export function estimateContextTokens(messages: readonly Message[]): number {
+	let chars = 0;
+	for (const m of messages) {
+		chars += typeof m.content === "string" ? m.content.length : JSON.stringify(m.content).length;
+	}
+	return Math.ceil(chars / 4);
+}
+
+/** Catalog rates at this context size: the highest price tier whose threshold
+ *  the context exceeds (same rule as pi-ai: strictly greater). */
+function effectiveRates(cost: NonNullable<Model<Api>["cost"]>, contextTokens: number): ModelCostRates {
+	let rates: ModelCostRates = cost;
+	let threshold = -1;
+	for (const tier of cost.tiers ?? []) {
+		if (contextTokens > tier.inputTokensAbove && tier.inputTokensAbove > threshold) {
+			rates = tier;
+			threshold = tier.inputTokensAbove;
+		}
+	}
+	return rates;
+}
+
+/** Estimated dollar cost of one turn, or undefined when pricing is unknown.
+ *  Cache reads are ignored on purpose: the cached prefix is not known before
+ *  the request, and ignoring it keeps the estimate conservative. */
+export function estimateTurnCost(
+	model: Model<Api>,
+	contextTokens: number,
+	outputTokens: number = ESTIMATED_OUTPUT_TOKENS,
+): number | undefined {
+	if (!model.cost) return undefined;
+	const rates = effectiveRates(model.cost, contextTokens);
+	return (contextTokens * rates.input + outputTokens * rates.output) / 1_000_000;
+}
+
+/**
+ * The cheapest model of `pool` for this turn among those AT LEAST as capable
+ * as `representative` — capability read through the same output-price proxy
+ * as buildTiers, so the difficulty decision is never weakened. Ties and
+ * unknown prices keep the representative (stability over micro-savings).
+ */
+export function cheapestAtLeastAsCapable(
+	pool: readonly Model<Api>[],
+	representative: Model<Api>,
+	contextTokens: number,
+): Model<Api> {
+	const baseCost = estimateTurnCost(representative, contextTokens);
+	if (baseCost === undefined) return representative;
+	const capability = representative.cost?.output ?? UNKNOWN_OUTPUT_COST;
+	let best = representative;
+	let bestCost = baseCost;
+	for (const m of pool) {
+		if (m === representative) continue;
+		if (!m.cost) continue; // unknown price: cannot be proven cheaper
+		if ((m.cost.output ?? UNKNOWN_OUTPUT_COST) < capability) continue; // less capable
+		const cost = estimateTurnCost(m, contextTokens);
+		if (cost !== undefined && cost < bestCost) {
+			best = m;
+			bestCost = cost;
+		}
+	}
+	return best;
 }
 
 // Status (one discreet line)
@@ -674,7 +765,13 @@ async function rerouteCurrentTurn(
 		source = "local";
 	}
 	const th = capThinking(thinking, userCap);
-	const m = buildTiers(ctx, avoid)[tier];
+	const tierModel = buildTiers(ctx, avoid)[tier];
+	// Same capacity floor, cheaper bill for this exact context size.
+	const m = cheapestAtLeastAsCapable(
+		candidatePool(ctx, avoid),
+		tierModel,
+		estimateContextTokens(request.messages),
+	);
 	return toRoute(pi, ctx, m, th, source, {
 		modelId: m.id,
 		providerId: m.provider,
