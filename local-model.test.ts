@@ -173,6 +173,26 @@ test("write/bash/run tasks stay on the cloud model", () => {
 	}
 });
 
+test("continuation words never route: they resume work in progress", () => {
+	for (const p of [
+		"continue",
+		"continue le refactor",
+		"vas-y",
+		"reprends le projet",
+		"ensuite",
+		"fais-le",
+		"fonce",
+		"go on",
+		"keep going",
+		"proceed",
+		"next",
+		"termine ça",
+		"finis le job",
+	]) {
+		assert.equal(isSimplePrompt(p), false, `a continuation word must not reach the local model: ${p}`);
+	}
+});
+
 test("length cap", () => {
 	assert.ok(isSimplePrompt("a".repeat(299)));
 	assert.equal(isSimplePrompt("a".repeat(301)), false);

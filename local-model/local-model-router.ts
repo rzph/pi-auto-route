@@ -94,6 +94,10 @@ export function isSimplePrompt(prompt: string): boolean {
 	if (/```|[{}]|<\//.test(p)) return false;
 	if (/\b(write|edit|bash|git\s+(?:commit|push)|patch|run\s+(?:the\s+)?tests?|run\s+(?:the\s+)?build|run\s+command)\b/i.test(p)) return false;
 	if (/\b(corrige|modifie|cr[ée]e|écris|supprime|déplace|renomme|lance|execute|installe|compile|déploie|analyse)\b/i.test(p)) return false;
+	// Continuation words ("continue", "vas-y", "reprends"…) resume work in
+	// progress: they are never chat turns, whatever their length, and the local
+	// model must not inherit a task started on the cloud.
+	if (/^(?:continue\w*|vas-?y|reprends?|ensuite|fonce|go\s+on|keep\s+going|proceed|carry\s+on|resume\b|next\b|fais(?:-|\s)le|termine|finis)\b/i.test(p)) return false;
 	// "lis /tmp/test.txt" is read-only; only reject paths that clearly imply write/edit
 	if (/\/(home|data|tmp|usr|etc|var)\//.test(p) && !/^(?:lis|read|montre|affiche|regarde)\s/i.test(p)) return false;
 	return true;
