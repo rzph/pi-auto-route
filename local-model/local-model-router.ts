@@ -7,7 +7,10 @@
  * aliases so existing installations do not break.
  *
  * Companion to auto-route: auto-route chooses the right cloud model per turn;
- * this extension takes the trivial prompts off the cloud entirely. It stays out
+ * this extension takes the trivial prompts off the cloud entirely — but only
+ * while the selected model is auto-route's virtual model (`auto/auto`): a
+ * manually picked model is always respected and never delegates to the local
+ * server. It stays out
  * of `pi.extensions` on purpose — without the local server it would do nothing
  * but warn. Setup: see local-model/README.md.
  *
@@ -199,6 +202,11 @@ export default function (pi: ExtensionAPI) {
 
 	const isLocalModel = (m?: Model<Api> | null): boolean => !!m && m.provider === PROVIDER && m.id === MODEL_ID;
 
+	/** The local router only fires when the selected model is the auto-route
+	 *  virtual model (`auto/auto`): a manually picked model is always respected. */
+	const isAutoRoute = (m?: Model<Api> | null): boolean =>
+		!!m && m.provider === "auto" && m.id === "auto";
+
 	/** pi.setModel throws when the provider has no credentials. */
 	async function setModel(model: Model<Api>): Promise<boolean> {
 		try {
@@ -324,10 +332,14 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("before_agent_start", async (event, ctx) => {
 		const prompt = event.messageType === "user" ? (event.prompt ?? "") : "";
-		const canRoute =
-			event.messageType === "user" &&
+		const userMessage = event.messageType === "user";
+		const simpleAndFits =
+			userMessage &&
 			isSimplePrompt(prompt) &&
 			contextFitsLocal(ctx, prompt, event.systemPrompt);
+		// NEW routing to the local model: only when the selected model is the
+		// auto-route virtual model. A manually picked model is always respected.
+		const canRoute = simpleAndFits && isAutoRoute(ctx.model);
 
 		if (!isLocalModel(ctx.model)) {
 			if (!canRoute) return;
@@ -348,7 +360,7 @@ export default function (pi: ExtensionAPI) {
 
 		// Already local: an auto-routed turn leaves on a complex/heavy follow-up or a
 		// dead server. A manual pick is kept, and the tools/skills stay stripped either way.
-		if (autoRouted && (!canRoute || (await serverState()) !== "ready")) {
+		if (autoRouted && (!simpleAndFits || (await serverState()) !== "ready")) {
 			await leaveLocalModel(ctx);
 			return;
 		}

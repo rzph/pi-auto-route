@@ -26,6 +26,8 @@ const {
 const LOCAL = { provider: "qwen-local", id: "qwen3.5-4b-q4_k_m" };
 const REMOTE = { provider: "opencode-go", id: "gemini-4-argon" };
 const GOOGLE = { provider: "google", id: "gemini-4-hydrogen" };
+/** auto-route's virtual model: the only selection that delegates to the local server. */
+const AUTO = { provider: "auto", id: "auto" };
 const ALL_TOOLS = ["read", "bash", "edit", "write"];
 const CLOUD_TOOLS = ["read", "bash", "edit", "write", "codemode", "mcp__spotify__play"];
 
@@ -88,7 +90,7 @@ function fakePi() {
 		},
 		modelRegistry: {
 			find: (provider, id) =>
-				[LOCAL, REMOTE, GOOGLE].find((m) => m.provider === provider && m.id === id),
+				[AUTO, LOCAL, REMOTE, GOOGLE].find((m) => m.provider === provider && m.id === id),
 		},
 		getContextUsage: () => ({
 			tokens: state.contextTokens,
@@ -181,6 +183,7 @@ test("length cap", () => {
 test("a simple prompt routes to the local model on the built-in tools, and the session is handed back", async () => {
 	const { fire, state } = fakePi();
 	state.health = [200];
+	state.model = AUTO; // /model → auto
 	const restore = stubHealth(state);
 	try {
 		await fire("session_start", {});
@@ -195,7 +198,7 @@ test("a simple prompt routes to the local model on the built-in tools, and the s
 		assert.deepEqual(turn.systemPromptOptions.skills, [], "skills are stripped for the local turn");
 
 		await fire("agent_settled", {});
-		assert.deepEqual(state.model, REMOTE, "the session goes back on its own");
+		assert.deepEqual(state.model, AUTO, "the session goes back on its own");
 		assert.deepEqual(state.tools, CLOUD_TOOLS, "and keeps its full tool set");
 	} finally {
 		restore();
@@ -205,6 +208,7 @@ test("a simple prompt routes to the local model on the built-in tools, and the s
 test("a simple prompt stays on the main model when session context exceeds the local window", async () => {
 	const { fire, state } = fakePi();
 	state.health = [200];
+	state.model = AUTO;
 	state.contextTokens = 50_000; // long session history
 	const restore = stubHealth(state);
 	try {
@@ -213,7 +217,7 @@ test("a simple prompt stays on the main model when session context exceeds the l
 		await fire("before_agent_start", turn);
 		assert.deepEqual(
 			state.model,
-			REMOTE,
+			AUTO,
 			"routing 50k tokens to a 32768-token server would fail with 400 exceed_context_size_error",
 		);
 		assert.deepEqual(state.tools, CLOUD_TOOLS);
@@ -226,6 +230,7 @@ test("a simple prompt stays on the main model when session context exceeds the l
 test("post-compaction unknown usage falls back to projected message size", async () => {
 	const { ctx, fire, state } = fakePi();
 	state.health = [200];
+	state.model = AUTO;
 	state.contextTokens = null; // right after compaction on the main model (keepRecentTokens: 20000)
 	state.projectedMessages = [
 		{ role: "compactionSummary", summary: "s".repeat(90_000) },
@@ -236,7 +241,7 @@ test("post-compaction unknown usage falls back to projected message size", async
 		assert.equal(contextFitsLocal(ctx() as never, "bonjour"), false);
 		await fire("session_start", {});
 		await fire("before_agent_start", userTurn("bonjour"));
-		assert.deepEqual(state.model, REMOTE, "post-compaction history (~47.5k tokens) must not route locally");
+		assert.deepEqual(state.model, AUTO, "post-compaction history (~47.5k tokens) must not route locally");
 	} finally {
 		restore();
 	}
@@ -245,16 +250,18 @@ test("post-compaction unknown usage falls back to projected message size", async
 test("a complex prompt is never routed, and cancels an earlier local routing", async () => {
 	const { fire, state } = fakePi();
 	state.health = [200];
+	state.model = AUTO;
 	const restore = stubHealth(state);
 	try {
 		await fire("session_start", {});
 		await fire("before_agent_start", userTurn("reprends le projet et corrige le build"));
-		assert.deepEqual(state.model, REMOTE);
+		assert.deepEqual(state.model, AUTO);
 		assert.deepEqual(state.tools, CLOUD_TOOLS);
 
 		await fire("before_agent_start", userTurn("bonjour"));
+		assert.deepEqual(state.model, LOCAL);
 		await fire("before_agent_start", userTurn("maintenant patch le fichier de config"));
-		assert.deepEqual(state.model, REMOTE, "the follow-up leaves the local model before the turn runs");
+		assert.deepEqual(state.model, AUTO, "the follow-up leaves the local model before the turn runs");
 		assert.deepEqual(state.tools, CLOUD_TOOLS);
 	} finally {
 		restore();
@@ -285,11 +292,12 @@ test("the request-size guard measures the local prompt, not the cloud one", () =
 test("a cold server is never launched by a prompt: /local:start owns that decision", async () => {
 	const { fire, state, commands } = fakePi();
 	state.health = [0]; // cold: nothing listens
+	state.model = AUTO;
 	const restore = stubHealth(state);
 	try {
 		await fire("session_start", {});
 		await fire("before_agent_start", userTurn("bonjour"));
-		assert.deepEqual(state.model, REMOTE, "no automatic model load behind the user's back");
+		assert.deepEqual(state.model, AUTO, "no automatic model load behind the user's back");
 		assert.deepEqual(state.tools, CLOUD_TOOLS);
 		await new Promise((r) => setTimeout(r, 50));
 		assert.equal(state.execs.length, 0, "a prompt never starts the server");
@@ -302,6 +310,24 @@ test("a cold server is never launched by a prompt: /local:start owns that decisi
 		assert.equal(state.execs.length, 1, "the explicit command started it once");
 		await fire("before_agent_start", userTurn("merci"));
 		assert.deepEqual(state.model, LOCAL);
+	} finally {
+		restore();
+	}
+});
+
+test("a simple prompt never leaves a manually selected model, even with the server ready", async () => {
+	const { fire, state } = fakePi();
+	state.health = [200];
+	const restore = stubHealth(state);
+	try {
+		await fire("session_start", {});
+		await fire("before_agent_start", userTurn("bonjour"));
+		assert.deepEqual(
+			state.model,
+			REMOTE,
+			"only the auto/auto selection delegates trivial turns to the local model",
+		);
+		assert.deepEqual(state.tools, CLOUD_TOOLS);
 	} finally {
 		restore();
 	}
@@ -329,6 +355,7 @@ test("a manual manual pick of the local model keeps the session, and gives it th
 test("the tool set is restored even when the user switches models mid-flight", async () => {
 	const { pi, fire, state } = fakePi();
 	state.health = [200];
+	state.model = AUTO;
 	const restore = stubHealth(state);
 	try {
 		await fire("session_start", {});
@@ -351,6 +378,7 @@ test("the tool set is restored even when the user switches models mid-flight", a
 test("a local turn whose tool results blow the window is windowed, not rejected", async () => {
 	const { fire, state } = fakePi();
 	state.health = [200];
+	state.model = AUTO;
 	const restore = stubHealth(state);
 	const big = (n: number) => "x".repeat(n);
 	const messages = [

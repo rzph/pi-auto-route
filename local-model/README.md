@@ -1,8 +1,11 @@
 # Routeur pour modèle local (add-on optionnel)
 
 L'extension route les petites questions et les lectures simples vers **un
-serveur llama.cpp local**, puis rend la session au modèle précédent. Aucun nom
-de modèle ni de provider n'est imposé : la configuration livrée (Qwen3.5-4B à
+serveur llama.cpp local**, puis rend la session au modèle précédent — mais
+uniquement quand le modèle sélectionné est le modèle virtuel d'auto-route
+(`auto/auto`). Un modèle choisi à la main dans `/model` est toujours respecté :
+le routeur local ne s'en mêle jamais. Aucun nom de modèle ni de provider n'est
+imposé : la configuration livrée (Qwen3.5-4B à
 32k) est un exemple mesuré, pas une contrainte. Elle reste volontairement hors
 de `pi.extensions` pour ne rien faire sur une machine sans serveur local.
 
